@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,23 @@ import harness.agent.loop as loop_mod
 from harness.agent.loop import run_agent, run_synthetic_hello
 from harness.agent.providers import LLMProvider, LLMResponse, TokenUsage, ToolInvocation
 from harness.redaction import MAX_FIELD_CHARS
+
+
+def test_cli_workspace_honors_vulcanbench_tmp_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CLI-harness scratch trees relocate onto daemon-visible paths."""
+    scratch = tmp_path / "scratch"
+    monkeypatch.setenv("VULCANBENCH_TMP_ROOT", str(scratch))
+    tmp_root, workspace = loop_mod._resolve_workspace(object(), "run-loc-1", tmp_path / "run")
+    assert tmp_root is not None
+    assert tmp_root.parent == scratch
+    assert workspace == tmp_root / "workspace"
+    assert scratch.exists()
+
+    monkeypatch.delenv("VULCANBENCH_TMP_ROOT")
+    tmp_root, workspace = loop_mod._resolve_workspace(object(), "run-loc-2", tmp_path / "run")
+    assert tmp_root is not None
+    assert tmp_root != scratch / tmp_root.name
+    shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 def test_run_agent_solves_hello_world(tmp_path: Path) -> None:
@@ -184,6 +202,66 @@ def test_run_agent_wall_clock_budget_aborts(tmp_path: Path) -> None:
     ]
     assert "budget_exceeded" in types
     assert "llm_request" not in types  # aborted before the first model call
+
+
+def test_run_agent_cli_agent_phase_reserves_grading_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CLI agent may not spend the whole run budget: the verifier must still run.
+
+    The CLI agent phase gets the deadline with the verifier's own subprocess
+    budget withheld, so an agent that runs out of wall clock mid-solution is
+    still graded on its real work instead of zeroed by the budget guard.
+    """
+    import time
+
+    import harness.agent.cli_agents as cli_agents_mod
+
+    class _SlowAdapter:
+        harness_id = "codex"
+
+        def __init__(self) -> None:
+            self.timeout_s: float | None = None
+
+        def run_task(self, *, workspace: Path, timeout_s: float | None, **_: Any):
+            self.timeout_s = timeout_s
+            # Real work, then run past the point a plain budget would expire.
+            (workspace / "hello.py").write_text("print('hello from vulcanbench')\n")
+            time.sleep((timeout_s or 0.0) + 0.3)
+            return cli_agents_mod.CliAgentOutcome(
+                harness="codex", finished=False, timed_out=True, num_turns=1
+            )
+
+    adapter = _SlowAdapter()
+    monkeypatch.setattr(
+        loop_mod,
+        "_resolve_run_engine",
+        lambda *a, **k: (adapter, None, None, None),
+    )
+
+    res = run_agent(
+        task_id="hello-world",
+        model="codex:gpt-5.1",
+        output_dir=tmp_path,
+        tasks_root=Path("tasks/v1"),
+        judges=False,
+        timeout_s=1.5,
+    )
+    summary = res["summary"]
+
+    # The agent phase was capped, not given the whole window.
+    assert adapter.timeout_s is not None
+    assert adapter.timeout_s < 1.0
+    # The agent blew through even its capped view, yet the hidden verifier
+    # still ran and saw the file the agent wrote.
+    assert summary["scores"]["functional"] == 1.0
+    assert "run budget exceeded before verification" not in str(summary.get("verifier"))
+    types = [
+        json.loads(line)["type"]
+        for line in (tmp_path / res["run_id"] / "trace.jsonl").read_text().splitlines()
+    ]
+    assert "test_result" in types
+    assert "budget_exceeded" in types
 
 
 def test_run_agent_budget_expiring_during_provider_does_not_finish(

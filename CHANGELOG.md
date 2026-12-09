@@ -21,7 +21,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   removes web and session features, and confines the agent to the task
   workspace: Seatbelt on macOS, bubblewrap on Linux (host read-only, writes
   only to the workspace and scratch dirs, benchmark checkout and vendor
-  agent dirs masked with tmpfs, network shared for local inference only).
+  agent dirs masked with tmpfs). On Linux the network is isolated by
+  default like the OMP sandbox: the declared endpoint is bridged through
+  the host relay (`127.0.0.1:3129`), `VULCANBENCH_NET_ALLOW` gates any
+  extra egress, and `VULCANBENCH_PI_OPEN_NET=1` restores the shared
+  network for built-in hosted specs that cannot be bridged.
+
+- **Isolated network for the OMP sandbox** (`--harness omp` on Linux,
+  `harness/agent/net_relay.py`): the agent's network namespace now has
+  loopback only by default, closing the leak where a shared-network sweep
+  let the agent fetch public-PR fixes for v3 tasks. The staged
+  `models.yml` baseUrl is rewritten to a host-side relay (raw bridge on
+  loopback, so model calls never depend on the agent runtime honoring
+  proxy variables), package-manager egress is opt-in per machine through
+  `VULCANBENCH_NET_ALLOW` (comma-separated exact hostnames; denied
+  CONNECTs get 403 and every proxy decision is logged to
+  `relay-events.jsonl` in the session scratch), and
+  `VULCANBENCH_OMP_OPEN_NET=1` restores the previous shared-network
+  sandbox. Docker-sandboxed verification is unaffected; only the agent's
+  host-side process loses network.
 
 - **OMP coding-agent harness** (`--harness omp`,
   `harness/agent/omp_agent.py`): runs the omp CLI (pi fork, verified on
@@ -34,7 +52,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   scratch HOME so omp's live runtime state cannot touch the operator's
   tree mid-sweep. `--model <provider>/<model>` passes through verbatim,
   `--thinking` carries the effort label, and omp's usage receipts fold
-  into the standard token and cost accounting.
+  into the standard token and cost accounting. The staged HOME carries
+  config only: chat history, session transcripts, caches and blobs never
+  enter the agent home, so previous benchmark attempts cannot leak into a
+  run through `~/.omp`. omp has no Pi `--offline` flag; its web search
+  tools stay inert because the child environment carries no search
+  provider API keys, and any fetch the agent attempts through plain
+  `bash` is caught by the contamination audit.
+
+- **Contamination audit reads CLI-harness streams**
+  (`harness/agent/run_audit.py`): pi and omp runs have no web tools, so a
+  contaminated agent reaches the internet through plain `bash` (`curl` or
+  `wget` to upstream diff endpoints, `git fetch` of a fix PR, `pip`/`npm`
+  installs). The audit now counts URL arguments in fetch-style tool calls
+  and egress commands in recorded shell lines, verdicted on the same
+  upstream-access / solution-retrieval scale used for web-tool harnesses.
+  On the first local sweep this flagged 25 omp runs whose agents had
+  fetched upstream fixes; those runs were deleted.
 
 - **Ledger orchestration engine** (`--harness orchestrator`, composed spec
   `orchestrator:provider:model`): the API tool loop runs under a manager that
@@ -93,6 +127,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The integrity audit reads the relay log as ground truth.** Isolated
+  pi/omp runs archive `relay-events.jsonl` into the run directory
+  (`pi-session/`, `omp-session/`), and a shell egress attempt to a host
+  the relay denied on every connection now counts as blocked
+  (`web_blocked`), not as a fetch. Previously a blocked `curl` to the
+  task's upstream repo was flagged `upstream_access`, punishing exactly
+  the runs where isolation worked. Adapters also remove the per-run
+  scratch HOME after archiving the evidence; the previous behavior
+  accumulated tens of gigabytes under `/tmp` across a sweep.
+
 - **The frontier suite directory is now `tasks/coding-intelligence-index-v4`**,
   matching its public name (Coding Intelligence Index v4). It was previously
   `tasks/cii-v2`, an internal build id that predated the public naming. The old
@@ -101,6 +145,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   historical documents (charter freeze notes, candidate log, changelog entries)
   intentionally retain the old id as history. The release assets moved to
   `docs/results/cii-v4-release/` and `scripts/cii-v4-release/`.
+
+### Fixed
+
+- **Sandboxed pi/omp runs could hang forever after the agent finished.**
+ The relay bridge wrapper's socat watchdog subshells inherited the agent's
+ stdout/stderr pipes and their liveness poll (`kill -0`) succeeds against
+ zombie pids, so a race in sandbox teardown left the reader threads blocked
+ on a pipe that would never close: the GPU went idle, the run directory
+ stopped growing, and the task never graded. Watchers now run with their
+ own file descriptors detached and poll the process state in
+ `/proc/$PPID/stat`, ending when the agent disappears or turns into a
+ zombie. (Reading `/proc/$PPID/exe` instead looked equivalent but is not:
+ bubblewrap drops capabilities, the poll fails instantly inside the
+ sandbox, and the watchers kill the model bridge, so every request failed
+ with a connection error before the agent did any work.)
 
 ### Added
 
@@ -307,6 +366,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **CLI-harness runs stop mis-scoring when the Docker daemon cannot see the
+  workspace.** Pi/OMP/claude-code/codex runs work in a scratch directory outside
+  the checkout, and grading executes the hidden tests through the Docker sandbox
+  against that same directory. A daemon on another VM or host (Docker Desktop,
+  remote `DOCKER_HOST`) does not necessarily share the host's `/tmp`: the bind
+  mount then shows up as an *empty* `/workspace` inside the container, every
+  declared test exits "file or directory not found", and a model that solved the
+  task records `functional: 0.0` with no infrastructure error (observed: the
+  Oct 19 omp runs against a local llama.cpp server). `DockerToolExecutor.
+  verify_bind_mount()` now probes the mount before any scoring and fails the run
+  loudly, on every docker path (agent loop, regrade, validate). The scratch tree
+  is relocatable via `VULCANBENCH_TMP_ROOT`, which points CLI workspaces at a
+  path the daemon can see (e.g. under `$HOME`; the bubblewrap sandbox still masks
+  the benchmark checkout, so leak resistance is unchanged).
 - **Python 3.13+ installs are usable again.** `audioop` left the stdlib in 3.13 (PEP 594),
   and `harness/voice/audio.py` imports it at module scope, so on 3.13/3.14 *every*
   `vulcanbench` command died at import, not just the voice suite. The `audioop-lts`

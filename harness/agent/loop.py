@@ -146,6 +146,30 @@ class _RunDeadline:
         collector.record("budget_exceeded", payload)
 
 
+class _ReserveDeadline(_RunDeadline):
+    """View of the run deadline with the last ``reserve_s`` withheld.
+
+    Model phases consume this view, so the hidden verifier and evaluation
+    stages always start with at least ``reserve_s`` of wall clock left. This
+    mirrors how the plain ``vulcan`` loop keeps that room by self-limiting its
+    steps: a stop under the reserve is self-limitation, not a budget breach,
+    so it never sets the shared ``exceeded`` flag and the run is scored
+    honestly (no "run budget exceeded before verification" zeroes). Used by
+    the orchestrator engine and by CLI-harness agent phases.
+    """
+
+    def __init__(self, inner: _RunDeadline, reserve_s: float) -> None:
+        super().__init__(inner.started_mono, inner.timeout_s)
+        self._inner = inner
+        self._reserve_s = max(0.0, reserve_s)
+
+    def remaining_s(self) -> float | None:
+        remaining = self._inner.remaining_s()
+        if remaining is None:
+            return None
+        return max(0.0, remaining - self._reserve_s)
+
+
 def run_agent(  # noqa: PLR0915
     task_id: str,
     model: str,
@@ -515,6 +539,14 @@ def _execute_agent(
     """Run the agent phase: vendor CLI, ledger orchestration, or the model loop."""
     if cli_adapter is not None:
         _, cli_model = parse_model_spec(model)
+        # A CLI agent cannot self-limit on the run budget the way the
+        # in-process loop does, so hold back grading wall clock: the task's
+        # verifier subprocess budget plus a margin for manifest/evaluate.
+        # Capped at half the window so short runs still give the agent room.
+        grading_reserve = resolve_verifier_timeout_s(task.metadata, DEFAULT_TIMEOUT) + 60
+        window = deadline.remaining_s()
+        if window is not None:
+            grading_reserve = min(grading_reserve, window / 2.0)
         outcome = cli_adapter.run_task(
             workspace=workspace,
             prompt=build_cli_prompt(task.issue),
@@ -523,7 +555,7 @@ def _execute_agent(
             max_turns=effective_max_steps,
             collector=collector,
             stream_log_path=run_dir / "cli-agent-stream.jsonl",
-            timeout_s=deadline.remaining_s(),
+            timeout_s=_ReserveDeadline(deadline, grading_reserve).remaining_s(),
             network=network,
             max_run_cost=max_run_cost,
             effort=effort_meta.provider_value if effort_meta and effort_meta.supported else None,
@@ -1049,9 +1081,11 @@ def _make_executor(
                 "resources": (resources or ResourceSpec()).to_dict(),
             },
         )
-        return DockerToolExecutor(
+        executor = DockerToolExecutor(
             workspace, image=resolved_image, network=network, resources=resources
         )
+        executor.verify_bind_mount()
+        return executor
     if sandbox == "auto":
         if _docker_available():
             collector.record(
@@ -1063,9 +1097,11 @@ def _make_executor(
                     "resources": (resources or ResourceSpec()).to_dict(),
                 },
             )
-            return DockerToolExecutor(
+            executor = DockerToolExecutor(
                 workspace, image=resolved_image, network=network, resources=resources
             )
+            executor.verify_bind_mount()
+            return executor
         if os.environ.get("VULCANBENCH_ALLOW_HOST_EXEC") != "1":
             raise SandboxError(
                 "sandbox 'auto': Docker daemon unavailable. Refusing to run "
@@ -1317,10 +1353,23 @@ def _resolve_workspace(
     all 46 solved. Those runs get a workspace with no benchmark data anywhere
     above it; :func:`_reclaim_agent_workspace` moves the tree back into the run
     dir afterwards so artifacts land where every other tool expects them.
+
+    ``VULCANBENCH_TMP_ROOT`` relocates the scratch tree (e.g. onto ``$HOME``)
+    when the Docker daemon cannot see the default temp dir: a daemon on another
+    VM or host (Docker Desktop, remote ``DOCKER_HOST``) does not necessarily
+    share the host's ``/tmp``, and a bind mount of an invisible path shows up
+    inside the container as an empty ``/workspace``, silently zeroing every
+    declared test. :meth:`DockerToolExecutor.verify_bind_mount` fails loudly
+    in that case; this override is the fix it points to.
     """
     if cli_adapter is None:
         return None, run_dir / "workspace"
-    tmp_root = Path(tempfile.mkdtemp(prefix=f"vulcanbench-{run_id}-"))
+    base = os.environ.get("VULCANBENCH_TMP_ROOT")
+    if base:
+        base_path = Path(base).expanduser()
+        base_path.mkdir(parents=True, exist_ok=True)
+        base = str(base_path)
+    tmp_root = Path(tempfile.mkdtemp(prefix=f"vulcanbench-{run_id}-", dir=base or None))
     return tmp_root, tmp_root / "workspace"
 
 

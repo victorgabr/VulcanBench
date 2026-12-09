@@ -177,6 +177,34 @@ class DockerToolExecutor(ToolProtocol):
         except Exception as e:
             raise SandboxError(f"failed to start sandbox container from {image!r}: {e}") from e
 
+    def verify_bind_mount(self) -> None:
+        """Prove the daemon can actually see the workspace before grading starts.
+
+        A Docker daemon on another VM or host (Docker Desktop, remote
+        ``DOCKER_HOST``) can silently bind-mount a path it cannot see, the
+        host's ``/tmp`` being the classic case: the container then sees an
+        empty ``/workspace``, every declared test command exits "file or
+        directory not found", and an agent that solved the task scores
+        functional 0.0 with no infrastructure error to explain it (observed
+        on omp/pi CLI-harness runs whose workspaces live under ``/tmp``).
+        Run this before any scoring depends on the mount.
+        """
+        probe = self.workspace / ".vulcanbench-mount-probe"
+        try:
+            probe.write_text("probe\n", encoding="utf-8")
+            res = self._exec(f"test -r {_CONTAINER_WORKDIR}/{probe.name}")
+        finally:
+            probe.unlink(missing_ok=True)
+        if res.get("exit_code") != 0:
+            raise SandboxError(
+                f"the sandbox container cannot see the workspace {str(self.workspace)!r} "
+                f"through its /workspace bind mount. The Docker daemon likely runs in "
+                f"a VM or on another host that does not share this path (the host's "
+                f"/tmp is the classic case). Run the benchmark from a path the daemon "
+                f"can see; for CLI harnesses set VULCANBENCH_TMP_ROOT to a directory "
+                f"on a shared path (e.g. under $HOME) so agent workspaces land there."
+            )
+
     # --- file operations: delegate to the host-side executor ------------------
     def list_files(self, args: ListFilesArgs) -> Any:
         return self._files.list_files(args)

@@ -26,6 +26,15 @@ import uuid
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+
+from harness.agent.net_relay import (
+    BRIDGE_PORT,
+    PROXY_PORT,
+    NetRelay,
+    bridge_wrap,
+    endpoint_origin,
+)
 
 from harness.agent.cli_agents import (
     CliAgentOutcome,
@@ -47,11 +56,30 @@ CHILD_KEY_ENV = {"meta": "MUSE_API_KEY"}
 # endpoint: the models.json in VULCANBENCH_PI_CONFIG declares the provider
 # block (baseUrl + api + models) and carries the key or a dummy, so no API
 # key environment variable is required.
-PROTECTED_PATHS = (
-    Path(__file__).resolve().parents[2],
-    Path.home() / ".codex",
-    Path.home() / ".claude",
-    Path.home() / ".local/share/muse/sessions",
+# Host data never enters the agent sandbox. The base OS stays read-only so
+# node, Pi and the shell tools work; home directories, host temp/runtime
+# areas, package state and every mounted data volume are masked with tmpfs,
+# so the agent sees its workspace and nothing outside it. Before 2026-12-04
+# the whole host was bind-mounted read-only: a model-run `find /` in a v3
+# flask task spent the whole medium-scale budget crawling two 5.5 TB HDDs,
+# and integrity audits kept flagging out_of_workspace reads (other runs'
+# directories under ~/.cache/vulcanbench, host package trees).
+SANDBOX_MASKS = ("/home", "/root", "/mnt", "/media", "/srv", "/var", "/tmp", "/run")
+_DATA_FSTYPES = frozenset(
+    {
+        "ext2",
+        "ext3",
+        "ext4",
+        "xfs",
+        "btrfs",
+        "f2fs",
+        "vfat",
+        "exfat",
+        "ntfs",
+        "ntfs3",
+        "jfs",
+        "reiserfs",
+    }
 )
 DISABLED_RESOURCES = (
     "--no-session",
@@ -92,29 +120,66 @@ def _declared_providers() -> dict[str, Any]:
     return data.get("providers") or {}
 
 
-def _bwrap_argv(workspace: Path, scratch: Path) -> list[str]:
-    """Linux confinement: host read-only, writes only workspace and scratch,
-    the benchmark checkout and vendor agent dirs masked with tmpfs."""
-    argv = [
-        "bwrap",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--bind",
-        str(workspace),
-        str(workspace),
-        "--bind",
-        str(scratch),
-        str(scratch),
-    ]
-    for path in PROTECTED_PATHS:
-        if path.is_dir():
-            argv += ["--tmpfs", str(path)]
+def _volume_masks() -> list[str]:
+    """Non-root block-device mount points (data volumes) to mask.
+
+    ``--ro-bind / /`` carries every host mount into the sandbox, so an agent
+    can crawl attached volumes; tmpfs-ing each mount point hides its contents
+    while the base bind keeps the OS tree. tmpfs/proc-style mounts are left
+    alone: they are not host data, and masking /dev or /sys would break the
+    sandbox itself."""
+    try:
+        lines = Path("/proc/self/mountinfo").read_text().splitlines()
+    except OSError:
+        return []
+    masks = set()
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 6 or fields[4] == "/":
+            continue
+        _, sep, right = line.partition(" - ")
+        if sep and right.split(" ", 1)[0] in _DATA_FSTYPES:
+            mount = fields[4]
+            for esc, char in (("\\040", " "), ("\\011", "\t"), ("\\012", "\n")):
+                mount = mount.replace(esc, char)
+            masks.add(mount)
+    return sorted(masks)
+
+
+def _agent_runtime_binds(node: Path, cli: Path) -> tuple[Path, Path]:
+    """The only host-home paths a sandboxed Pi may read: the node binary and
+    its release directory (the bundle's node_modules live alongside it)."""
+    bundle = cli.parent
+    for parent in cli.parents:
+        if parent.parent.name == "releases":
+            bundle = parent
+            break
+    return (node, bundle)
+
+
+def _bwrap_argv(
+    workspace: Path, scratch: Path, agent_ro_binds: tuple[Path, ...] = ()
+) -> list[str]:
+    """Linux confinement: base OS read-only with all host data masked (see
+    SANDBOX_MASKS), writes only workspace and scratch, and only the pinned
+    agent runtime readable out of the masked home tree. The masks come
+    before the binds so the explicit binds re-appear above them; bwrap
+    creates the parents a nested bind needs."""
+    argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    for mask in [*SANDBOX_MASKS, *_volume_masks()]:
+        if Path(mask).is_dir():
+            argv += ["--tmpfs", mask]
+    argv += ["--bind", str(workspace), str(workspace), "--bind", str(scratch), str(scratch)]
+    for path in agent_ro_binds:
+        argv += ["--ro-bind", str(path), str(path)]
     return argv
+
+
+def _rewrite_models_json(models_json: Path, provider: str, new_url: str) -> None:
+    """Point the staged provider block's baseUrl at the loopback bridge."""
+    data = json.loads(models_json.read_text(encoding="utf-8"))
+    data["providers"][provider]["baseUrl"] = new_url
+    models_json.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
 def _version(node: Path, cli: Path) -> str | None:
@@ -253,6 +318,8 @@ class PiAdapter:
         (scratch / "tmp").mkdir()
         agent_dir = scratch / "agent"
         shutil.copytree(config, agent_dir)
+        relay: NetRelay | None = None
+        shell_wrap: str | None = None
         env = _subscription_env()
         env.update(
             {
@@ -277,12 +344,67 @@ class PiAdapter:
             )
             context = sandbox_context(scratch)
         elif shutil.which("bwrap"):
-            confinement = _bwrap_argv(workspace, scratch)
-            boundary_note = (
-                "Linux bubblewrap outer sandbox; host read-only; workspace/session writes only; "
-                "benchmark checkout and vendor agent dirs masked with tmpfs; network shared for "
-                "local inference; explicit TMPDIR context; no web tools"
-            )
+            confinement = _bwrap_argv(workspace, scratch, _agent_runtime_binds(node, cli))
+            if os.environ.get("VULCANBENCH_PI_OPEN_NET", "").strip().lower() in {"1", "true"}:
+                boundary_note = (
+                    "Linux bubblewrap outer sandbox; base OS read-only; workspace/session writes only; "
+                    "home, host temp/runtime and mounted data volumes masked with tmpfs; "
+                    "pinned Pi runtime read-only; network shared for "
+                    "local inference; explicit TMPDIR context; no web tools"
+                )
+            else:
+                # Default posture mirrors the omp adapter: the agent's netns has
+                # loopback only. The model endpoint is reachable through a raw
+                # bridge the staged config points at; everything else through an
+                # allow-listed proxy. An open network hands the agent the fix:
+                # an audited pi sweep on shared network reached upstream PRs or
+                # egressed out of policy in 13 of 14 runs.
+                models_json = agent_dir / "models.json"
+                base = json.loads(models_json.read_text(encoding="utf-8")).get("providers", {}).get(
+                    provider, {}
+                ).get("baseUrl")
+                if not base:
+                    raise ProviderError(
+                        f"network isolation: provider {provider!r} declares no baseUrl in "
+                        f"{models_json}, so its endpoint cannot be bridged; fix the pinned "
+                        "config or set VULCANBENCH_PI_OPEN_NET=1 for the shared-network sandbox"
+                    )
+                try:
+                    origin = endpoint_origin(base)
+                except ValueError as exc:
+                    raise ProviderError(str(exc)) from exc
+                allow = {
+                    h.strip().lower()
+                    for h in os.environ.get("VULCANBENCH_NET_ALLOW", "").split(",")
+                    if h.strip()
+                }
+                relay = NetRelay(scratch / "relay", origin, allow, scratch / "relay-events.jsonl")
+                relay.start()
+                base_parts = urlsplit(base)
+                _rewrite_models_json(
+                    models_json,
+                    provider,
+                    f"{base_parts.scheme}://127.0.0.1:{BRIDGE_PORT}{base_parts.path or ''}",
+                )
+                confinement = [*confinement, "--unshare-net"]
+                proxy_url = f"http://127.0.0.1:{PROXY_PORT}"
+                for key in (
+                    "HTTP_PROXY", "http_proxy", "HTTPS_PROXY",
+                    "https_proxy", "ALL_PROXY", "all_proxy",
+                ):
+                    env[key] = proxy_url
+                for key in ("NO_PROXY", "no_proxy"):
+                    env[key] = "127.0.0.1,localhost"
+                boundary_note = (
+                    "Linux bubblewrap outer sandbox; base OS read-only; workspace/session writes only; "
+                    "home, host temp/runtime and mounted data volumes masked with tmpfs; "
+                    "pinned Pi runtime read-only; network isolated: "
+                    f"loopback-only netns, model endpoint bridged on :{BRIDGE_PORT}, "
+                    f"allow-listed proxy on :{PROXY_PORT} "
+                    + (f"(allow: {', '.join(sorted(allow))}); " if allow else "(no other egress); ")
+                    + "explicit TMPDIR context; no web tools"
+                )
+                shell_wrap = bridge_wrap(scratch / "relay")
             context = sandbox_context(scratch)
         else:
             confinement = []
@@ -295,7 +417,7 @@ class PiAdapter:
                 f"$TMPDIR ({scratch / 'tmp'}).\n\n"
             )
         cmd = [
-            *confinement,
+            *(confinement if shell_wrap is None else [*confinement, "/bin/sh", "-c", shell_wrap, "vb-agent"]),
             str(node),
             str(cli),
             "--mode",
@@ -418,6 +540,18 @@ class PiAdapter:
                 kill()
                 proc.wait()
             reader.join(timeout=5)
+            if relay is not None:
+                relay.close()
+            # the relay decision log is the audit's evidence that egress was
+            # blocked, so archive it before the scratch HOME is removed
+            if stream_log_path:
+                archive = Path(stream_log_path).parent / "pi-session"
+                archive.mkdir(exist_ok=True)
+                with suppress(OSError):
+                    shutil.copyfile(
+                        scratch / "relay-events.jsonl", archive / "relay-events.jsonl"
+                    )
+            shutil.rmtree(scratch, ignore_errors=True)
         if stream_log_path:
             archive = Path(stream_log_path).parent / "pi-session"
             archive.mkdir(exist_ok=True)

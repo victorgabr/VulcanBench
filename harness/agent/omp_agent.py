@@ -24,6 +24,7 @@ import uuid
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from harness.agent.cli_agents import (
     CliAgentOutcome,
@@ -32,6 +33,7 @@ from harness.agent.cli_agents import (
     _subscription_env,
 )
 from harness.agent.muse_code import boundary_profile
+from harness.agent.net_relay import BRIDGE_PORT, PROXY_PORT, NetRelay, bridge_wrap, endpoint_origin
 from harness.agent.pi_agent import _bwrap_argv, add_usage, sandbox_context
 from harness.agent.providers import ProviderError
 from harness.pricing import cost_usd
@@ -48,6 +50,85 @@ DISABLED_RESOURCES = (
     "--no-rules",
     "--no-title",
 )
+# Agent-visible loopback ports inside the isolated netns: PROXY_PORT fronts
+# the allow-listed HTTP forward proxy (package managers, curl, git), and
+# BRIDGE_PORT fronts the operator's model endpoint. The staged models.yml
+# baseUrl is rewritten to the bridge, so model calls never depend on the
+# agent runtime honouring proxy variables, and a web-fetch tool that dials
+# a hostname directly simply has no route.
+
+
+def _profile_base_url(models_yml: Path, provider: str) -> str | None:
+    """The baseUrl inside a provider block of models.yml (minimal YAML walk)."""
+    if not models_yml.is_file():
+        return None
+    in_block = False
+    block_indent = 0
+    for line in models_yml.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if not in_block:
+            if stripped == f"{provider}:":
+                in_block, block_indent = True, indent
+            continue
+        if indent <= block_indent:
+            break
+        if stripped.startswith("baseUrl:"):
+            return stripped.split(":", 1)[1].strip().strip("'\"")
+    return None
+
+
+def _rewrite_base_url(models_yml: Path, provider: str, new_url: str) -> None:
+    """Point the staged provider block's baseUrl at the loopback bridge."""
+    lines = models_yml.read_text(encoding="utf-8").splitlines(keepends=True)
+    in_block = False
+    block_indent = 0
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if not in_block:
+            if stripped == f"{provider}:":
+                in_block, block_indent = True, indent
+            continue
+        if indent <= block_indent:
+            break
+        if stripped.startswith("baseUrl:"):
+            lines[i] = f"{' ' * indent}baseUrl: {new_url}\n"
+            break
+    models_yml.write_text("".join(lines), encoding="utf-8")
+
+
+# Ambient omp state that must not ride into a benchmark run: chat history,
+# session transcripts, caches and the 170 MB of blobs under the operator's
+# real ~/.omp carry previous runs (including previous benchmark attempts).
+# Only pinned config (config.yml, models.yml) is staged; omp recreates its
+# own runtime state in the scratch HOME.
+HOME_EXCLUDE = {
+    "agent.db",
+    "agent.db-shm",
+    "agent.db-wal",
+    "history.db",
+    "history.db-shm",
+    "history.db-wal",
+    "models.db",
+    "models.db-shm",
+    "models.db-wal",
+    "skill-descriptions.db",
+    "skill-descriptions.db-shm",
+    "skill-descriptions.db-wal",
+    "autoqa.db",
+    "sessions",
+    "terminal-sessions",
+    "blobs",
+    "cache",
+    "logs",
+    "predict",
+    "run",
+}
 
 
 def pinned_install() -> tuple[Path, str, Path | None]:
@@ -178,14 +259,17 @@ class OmpAdapter:
         config_source = config if config is not None else Path.home() / ".omp"
         if not config_source.is_dir():
             raise ProviderError(f"omp config source {config_source} is not a directory")
-        # The source's run/ tree is live runtime state (daemon sockets, locks);
-        # the sandboxed omp recreates what it needs under the staged home.
+        # The source's live runtime state (daemon sockets, locks, history,
+        # sessions, caches) never enters a benchmark run; the sandboxed omp
+        # recreates what it needs under the staged home.
         shutil.copytree(
             config_source,
             agent_home / ".omp",
-            ignore=lambda src, names: {"run"} if Path(src) == config_source else set(),
+            ignore=lambda src, names: {n for n in names if n in HOME_EXCLUDE},
         )
         env["HOME"] = str(agent_home)
+        relay: NetRelay | None = None
+        shell_wrap: str | None = None
         if sys.platform == "darwin":
             profile = boundary_profile(workspace, scratch)
             profile_path = scratch / "boundary.sb"
@@ -198,12 +282,65 @@ class OmpAdapter:
             )
             context = sandbox_context(scratch)
         elif shutil.which("bwrap"):
-            confinement = _bwrap_argv(workspace, scratch)
-            boundary_note = (
-                "Linux bubblewrap outer sandbox; host read-only; workspace/session writes only; "
-                "benchmark checkout and vendor agent dirs masked with tmpfs; network shared for "
-                "local inference; explicit TMPDIR context; no web tools"
-            )
+            confinement = _bwrap_argv(workspace, scratch, (binary,))
+            if os.environ.get("VULCANBENCH_OMP_OPEN_NET", "").strip().lower() in {"1", "true"}:
+                boundary_note = (
+                    "Linux bubblewrap outer sandbox; base OS read-only; workspace/session writes only; "
+                    "home, host temp/runtime and mounted data volumes masked with tmpfs; "
+                    "pinned omp binary read-only; network shared for "
+                    "local inference; explicit TMPDIR context; no web tools"
+                )
+            else:
+                # Default posture: the agent's netns has loopback only. The
+                # model endpoint is reachable through a raw bridge the staged
+                # config points at; everything else through an allow-listed
+                # proxy. v3 tasks derive from public PRs, so an open network
+                # hands the agent the fix (28% of an uncontaminated-policy
+                # sweep reached upstream).
+                models_yml = agent_home / ".omp" / "agent" / "models.yml"
+                base = _profile_base_url(models_yml, provider)
+                if not base:
+                    raise ProviderError(
+                        f"network isolation: provider {provider!r} declares no baseUrl in "
+                        f"{models_yml}, so its endpoint cannot be bridged; fix the pinned "
+                        "config or set VULCANBENCH_OMP_OPEN_NET=1 for the shared-network sandbox"
+                    )
+                try:
+                    origin = endpoint_origin(base)
+                except ValueError as exc:
+                    raise ProviderError(str(exc)) from exc
+                allow = {
+                    h.strip().lower()
+                    for h in os.environ.get("VULCANBENCH_NET_ALLOW", "").split(",")
+                    if h.strip()
+                }
+                relay = NetRelay(scratch / "relay", origin, allow, scratch / "relay-events.jsonl")
+                relay.start()
+                base_parts = urlsplit(base)
+                _rewrite_base_url(
+                    models_yml,
+                    provider,
+                    f"{base_parts.scheme}://127.0.0.1:{BRIDGE_PORT}{base_parts.path or ''}",
+                )
+                confinement = [*confinement, "--unshare-net"]
+                proxy_url = f"http://127.0.0.1:{PROXY_PORT}"
+                for key in (
+                    "HTTP_PROXY", "http_proxy", "HTTPS_PROXY",
+                    "https_proxy", "ALL_PROXY", "all_proxy",
+                ):
+                    env[key] = proxy_url
+                for key in ("NO_PROXY", "no_proxy"):
+                    env[key] = "127.0.0.1,localhost"
+                boundary_note = (
+                    "Linux bubblewrap outer sandbox; base OS read-only; workspace/session writes only; "
+                    "home, host temp/runtime and mounted data volumes masked with tmpfs; "
+                    "pinned omp binary read-only; network isolated: "
+                    f"loopback-only netns, model endpoint bridged on :{BRIDGE_PORT}, "
+                    f"allow-listed proxy on :{PROXY_PORT} "
+                    + (f"(allow: {', '.join(sorted(allow))}); " if allow else "(no other egress); ")
+                    + "explicit TMPDIR context; no web tools"
+                )
+                shell_wrap = bridge_wrap(scratch / "relay")
             context = sandbox_context(scratch)
         else:
             confinement = []
@@ -215,8 +352,7 @@ class OmpAdapter:
                 f"Execution environment: write temporary files inside the workspace or "
                 f"$TMPDIR ({scratch / 'tmp'}).\n\n"
             )
-        cmd = [
-            *confinement,
+        cli_cmd = [
             str(binary),
             "--mode",
             "json",
@@ -226,7 +362,11 @@ class OmpAdapter:
             "--thinking",
             effort,
         ]
-        cmd.append(context + prompt)
+        cli_cmd.append(context + prompt)
+        if shell_wrap:
+            cmd = [*confinement, "/bin/sh", "-c", shell_wrap, "vb-agent", *cli_cmd]
+        else:
+            cmd = [*confinement, *cli_cmd]
         session_id = str(uuid.uuid4())
         collector.record(
             "cli_agent_start",
@@ -333,10 +473,22 @@ class OmpAdapter:
             proc.wait()
         finally:
             timer.cancel()
+            if relay:
+                relay.close()
             if proc.poll() is None:
                 kill()
                 proc.wait()
             reader.join(timeout=5)
+            # the relay decision log is the audit's evidence that egress was
+            # blocked, so archive it before the scratch HOME is removed
+            if stream_log_path:
+                archive = Path(stream_log_path).parent / "omp-session"
+                archive.mkdir(exist_ok=True)
+                with suppress(OSError):
+                    shutil.copyfile(
+                        scratch / "relay-events.jsonl", archive / "relay-events.jsonl"
+                    )
+            shutil.rmtree(scratch, ignore_errors=True)
         if stream_log_path:
             archive = Path(stream_log_path).parent / "omp-session"
             archive.mkdir(exist_ok=True)

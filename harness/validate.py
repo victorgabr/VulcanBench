@@ -163,6 +163,7 @@ def _docker_runner(task: Task, workspace: Path, image: str | None) -> tuple[Runn
 
     resolved = resolve_sandbox_image(task, image)
     executor: DockerToolExecutor = DockerToolExecutor(workspace, image=resolved)
+    executor.verify_bind_mount()
     return _executor_runner(executor), executor
 
 

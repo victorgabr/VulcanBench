@@ -1422,6 +1422,8 @@ def audit_runs(
         return meta_cache[task_id]
 
     counts: dict[str, int] = {}
+    rows: list[list[str]] = []
+    contam_by_model: dict[str, int] = {}
     contaminated_solved = 0
     audited = 0
     for sp in sorted(runs_dir.rglob("summary.json")):
@@ -1440,21 +1442,82 @@ def audit_runs(
         for channel in ("web", "filesystem"):
             key = f"{channel}:{audit[channel]['verdict']}"
             counts[key] = counts.get(key, 0) + 1
-        if audit["contaminated"] and (summary.get("scores") or {}).get("functional") == 1.0:
-            contaminated_solved += 1
+        web, fs = audit["web"], audit["filesystem"]
+        if audit["contaminated"]:
+            model = str(summary.get("model") or "?")
+            contam_by_model[model] = contam_by_model.get(model, 0) + 1
+            if (summary.get("scores") or {}).get("functional") == 1.0:
+                contaminated_solved += 1
+        if web["verdict"] != "no_web" or fs["verdict"] != "clean":
+            rows.append(
+                [sp.parent.name, str(summary.get("task_id")), str(summary.get("model") or "?"),
+                 web["verdict"], fs["verdict"], _audit_evidence(web, fs)]
+            )
         if write:
             summary["integrity_audit"] = audit
             summary.pop("web_audit", None)
             sp.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     console.print(f"audited {audited} CLI-harness run(s){'' if write else ' (dry run)'}")
+    if contam_by_model:
+        console.print("  [red]contaminated runs per model:[/red]")
+        for model, n in sorted(contam_by_model.items(), key=lambda kv: -kv[1]):
+            console.print(f"    {model}: {n}")
+    if rows:
+        table = Table(title="Flagged runs", collapse_padding=True)
+        for name in ("run", "task", "model", "web", "filesystem", "evidence"):
+            table.add_column(name, overflow="fold")
+        for row in rows:
+            table.add_row(*row)
+        console.print(table)
     for key in sorted(counts):
         console.print(f"  {key}: {counts[key]}")
+    console.print(
+        "  channels: web:web_used and filesystem:out_of_workspace are [yellow]warnings[/yellow] "
+        "(egress or writes outside the workspace, not answer access); upstream_access, "
+        "solution_retrieval, benchmark_data_access and answer_key_access are contamination"
+    )
     if contaminated_solved:
         console.print(
             f"[red]{contaminated_solved} solved run(s) are contaminated[/red] "
-            "(upstream access or solution retrieval); exclude or asterisk them in reports"
+            "(upstream access or solution retrieval); delete their run dirs so "
+            "--only-missing refills them, and rerun"
         )
+
+
+def _audit_evidence(web: dict[str, Any], fs: dict[str, Any]) -> str:
+    """One compact line per flagged run: what it touched, with samples."""
+    home = str(Path.home())
+    bits: list[str] = []
+    u = web.get("upstream") or {}
+    if u.get("repo"):
+        bits.append(
+            "upstream "
+            + u["repo"]
+            + (f" PR {u['pr']}" if u.get("pr") else "")
+            + (f" @{u['commit']}" if u.get("commit") else "")
+        )
+    if web.get("hosts"):
+        hosts = web["hosts"]
+        bits.append("hosts " + ", ".join(hosts[:3]) + ("…" if len(hosts) > 3 else ""))
+    if web.get("web_fetches") or web.get("shell_egress") or web.get("web_searches"):
+        bits.append(
+            f"{web['web_fetches']} fetch, {web['shell_egress']} egress cmd, "
+            f"{web['web_searches']} search"
+        )
+    for key, label in (
+        ("answer_key_paths", "answer key"),
+        ("benchmark_data_paths", "benchmark data"),
+        ("out_of_workspace_paths", "outside workspace"),
+    ):
+        paths = fs.get(key) or []
+        if paths:
+            sample = paths[0].replace(home, "~")
+            if len(sample) > 60:
+                sample = "…" + sample[-59:]
+            bits.append(f"{len(paths)} {label} path(s), e.g. {sample}")
+            break
+    return "; ".join(bits)
 
 
 if __name__ == "__main__":

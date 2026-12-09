@@ -29,8 +29,8 @@ from typing import Any
 from harness.agent.loop import (
     _complete_provider,
     _remaining_timeout,
+    _ReserveDeadline,
     _run_model_loop,
-    _RunDeadline,
 )
 from harness.agent.protocol import RunCommandArgs, get_openai_tool_schemas
 from harness.orchestrator import gitstate, prompts
@@ -62,29 +62,6 @@ BEST_CLIP = 3_000
 PLAN_CLIP = 2_000
 WORKER_TAIL = 2_500
 DIFFSTAT_CLIP = 1_200
-
-
-class _ReserveDeadline(_RunDeadline):
-    """View of the run deadline with the last ``reserve_s`` withheld.
-
-    The engine's model phases consume this view, so the hidden verifier and
-    evaluation stages always start with at least ``reserve_s`` of wall clock
-    left. This mirrors how the plain ``vulcan`` loop keeps that room by
-    self-limiting its steps: a stop under the reserve is self-limitation, not
-    a budget breach, so it never sets the shared ``exceeded`` flag and the run
-    is scored honestly (no "run budget exceeded before verification" zeroes).
-    """
-
-    def __init__(self, inner: _RunDeadline, reserve_s: float) -> None:
-        super().__init__(inner.started_mono, inner.timeout_s)
-        self._inner = inner
-        self._reserve_s = max(0.0, reserve_s)
-
-    def remaining_s(self) -> float | None:
-        remaining = self._inner.remaining_s()
-        if remaining is None:
-            return None
-        return max(0.0, remaining - self._reserve_s)
 
 
 @dataclass

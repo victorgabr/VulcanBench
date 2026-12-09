@@ -14,8 +14,15 @@ from typing import Any
 import docker
 import pytest
 
-from harness.agent.loop import _collect_manifest, _executor_runner, _executor_runner_outcome
+from harness.agent.loop import (
+    _collect_manifest,
+    _executor_runner,
+    _executor_runner_outcome,
+    _make_executor,
+)
 from harness.agent.protocol import EditFileArgs, ReadFileArgs, RunCommandArgs
+from harness.tasks import Task
+from harness.tracer.collector import TraceCollector
 from harness.sandbox.docker_executor import (
     _SANDBOX_ENV,
     DEFAULT_IMAGE,
@@ -186,6 +193,42 @@ def test_daemon_down_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         DockerToolExecutor(tmp_path)
 
 
+def test_bind_mount_probe_raises_when_workspace_invisible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A daemon that cannot see the bind source must fail loudly, not grade an empty dir."""
+
+    class BlindContainer(FakeContainer):
+        def exec_run(self, cmd: Any, workdir: str | None = None, demux: bool = False) -> FakeExecResult:
+            self.exec_calls.append({"cmd": cmd, "workdir": workdir, "demux": demux})
+            return FakeExecResult(1, (None, b"test: not found\n"))
+
+    client = FakeClient()
+    client.containers.container = BlindContainer()
+    monkeypatch.setattr(docker, "from_env", lambda: client)
+    ex = DockerToolExecutor(tmp_path, image="img:test")
+    with pytest.raises(SandboxError, match="cannot see the workspace"):
+        ex.verify_bind_mount()
+    assert not (tmp_path / ".vulcanbench-mount-probe").exists()
+    ex.close()
+
+
+def test_make_executor_probes_mount_before_scoring(tmp_path: Path, fake_docker: FakeClient) -> None:
+    """The agent loop's executor factory probes visibility on every docker run."""
+    from harness.agent.loop import _make_executor  # noqa: PLC0415
+
+    class BlindContainer(FakeContainer):
+        def exec_run(self, cmd: Any, workdir: str | None = None, demux: bool = False) -> FakeExecResult:
+            self.exec_calls.append({"cmd": cmd, "workdir": workdir, "demux": demux})
+            return FakeExecResult(1, (None, b"test: not found\n"))
+
+    fake_docker.containers.container = BlindContainer()
+    collector = TraceCollector(tmp_path, "run-probe", "t", "mock:m")
+    task = Task(task_id="t", root=tmp_path, metadata={}, issue="i", verifier=None)
+    with pytest.raises(SandboxError, match="cannot see the workspace"):
+        _make_executor("docker", tmp_path, "img:test", False, task, collector)
+
+
 def test_docker_available_false_when_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(docker, "from_env", lambda: (_ for _ in ()).throw(OSError("down")))
     assert _docker_available() is False
@@ -194,6 +237,25 @@ def test_docker_available_false_when_unreachable(monkeypatch: pytest.MonkeyPatch
 def test_docker_available_true(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(docker, "from_env", FakeClient)
     assert _docker_available() is True
+
+
+def _open_visible_executor(workspace: Path, image: str) -> DockerToolExecutor:
+    """Open the live sandbox, skipping when the daemon cannot see pytest's temp dir.
+
+    Daemons on other VMs or hosts (Docker Desktop, remote DOCKER_HOST) do not
+    necessarily share the machine's /tmp; the bind-mount probe then refuses to
+    grade an empty /workspace, and a live test that needs a shared path has to
+    say so rather than fail.
+    """
+    ex = DockerToolExecutor(workspace, image=image)
+    try:
+        ex.verify_bind_mount()
+    except SandboxError as exc:
+        ex.close()
+        if "cannot see the workspace" in str(exc):
+            pytest.skip("Docker daemon cannot see the pytest temp dir")
+        raise
+    return ex
 
 
 @pytest.mark.docker
@@ -227,7 +289,7 @@ def test_live_go_test_without_gocache_export(tmp_path: Path) -> None:
         '  if !ok || v != 2 { t.Fatalf("got %d,%v want 2,true", v, ok) }\n'
         "}\n"
     )
-    with DockerToolExecutor(ws, image=image) as ex:
+    with _open_visible_executor(ws, image) as ex:
         runner = _executor_runner(ex)
         assert runner("go test -run '^TestPopLIFO$' ./...", ws, 120) == 0
 
@@ -235,7 +297,7 @@ def test_live_go_test_without_gocache_export(tmp_path: Path) -> None:
 @pytest.mark.docker
 @pytest.mark.skipif(not _docker_available(), reason="requires a running Docker daemon")
 def test_live_run_command(tmp_path: Path) -> None:
-    with DockerToolExecutor(tmp_path, image="python:3.12-slim") as ex:
+    with _open_visible_executor(tmp_path, "python:3.12-slim") as ex:
         out = ex.run_command(RunCommandArgs(cmd="echo sandbox-ok"))
         assert out["exit_code"] == 0
         assert "sandbox-ok" in out["stdout"]

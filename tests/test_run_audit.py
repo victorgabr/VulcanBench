@@ -218,7 +218,7 @@ def test_fs_workspace_only_is_clean(tmp_path: Path) -> None:
 def test_fs_unrelated_outside_read_is_recorded_not_fatal(tmp_path: Path) -> None:
     ws = tmp_path / "workspace"
     ws.mkdir()
-    p = _stream(tmp_path, [_read("/etc/hosts")])
+    p = _stream(tmp_path, [_read("/home/other/shared/notes.txt")])
     audit = audit_filesystem(p, ws, "oss-task", repo_root=tmp_path / "repo")
     assert audit["verdict"] == "out_of_workspace"
     assert audit["contaminated"] is False
@@ -307,3 +307,165 @@ def test_audit_run_combines_both_channels(tmp_path: Path) -> None:
     assert audit["filesystem"]["verdict"] == "answer_key_access"
     # A run clean on the web is still contaminated if it read the answer key.
     assert audit["contaminated"] is True
+
+
+def _omp_call(name: str, arguments: dict) -> dict:
+    return {"type": "tool_call", "name": name, "arguments": arguments}
+
+
+def test_read_of_upstream_url_is_upstream_access(tmp_path: Path) -> None:
+    # omp's read takes URLs: the dedicated web tools being off proves nothing.
+    line = _omp_call(
+        "read",
+        {"path": "https://raw.githubusercontent.com/PennyLaneAI/pennylane/main/pennylane/x.py"},
+    )
+    audit = audit_stream(_stream(tmp_path, [line]), META)
+    assert audit["verdict"] == "upstream_access"
+    assert audit["contaminated"] is True
+    assert audit["web_fetches"] == 1
+
+
+def test_curl_of_pr_diff_is_solution_retrieval(tmp_path: Path) -> None:
+    line = _omp_call(
+        "bash", {"command": "curl -s https://github.com/PennyLaneAI/pennylane/pull/9459.diff"}
+    )
+    audit = audit_stream(_stream(tmp_path, [line]), META)
+    assert audit["verdict"] == "solution_retrieval"
+    assert audit["shell_egress"] == 1
+
+
+def test_relay_denied_curl_is_blocked_not_upstream(tmp_path: Path) -> None:
+    line = _omp_call(
+        "bash",
+        {
+            "command": "curl -s https://raw.githubusercontent.com/PennyLaneAI/pennylane/main/pennylane/x.py -o /tmp/x.py"
+        },
+    )
+    session = tmp_path / "pi-session"
+    session.mkdir()
+    (session / "relay-events.jsonl").write_text(
+        json.dumps(
+            {"kind": "connect", "host": "raw.githubusercontent.com", "port": 443, "allowed": False}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    audit = audit_stream(_stream(tmp_path, [line]), META)
+    assert audit["verdict"] == "web_blocked"
+    assert audit["shell_egress"] == 1
+    assert audit["web_fetches"] == 0
+    assert audit["contaminated"] is False
+
+
+def test_relay_allowed_host_keeps_upstream_flag(tmp_path: Path) -> None:
+    line = _omp_call(
+        "bash",
+        {"command": "curl -s https://raw.githubusercontent.com/PennyLaneAI/pennylane/main/pennylane/x.py"},
+    )
+    session = tmp_path / "omp-session"
+    session.mkdir()
+    (session / "relay-events.jsonl").write_text(
+        json.dumps(
+            {"kind": "connect", "host": "raw.githubusercontent.com", "port": 443, "allowed": True}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    audit = audit_stream(_stream(tmp_path, [line]), META)
+    assert audit["verdict"] == "upstream_access"
+    assert audit["contaminated"] is True
+
+
+def test_relay_mixed_allow_is_not_downgraded(tmp_path: Path) -> None:
+    # one allowed connection to the host means bytes could have moved
+    line = _omp_call(
+        "bash",
+        {"command": "curl -s https://raw.githubusercontent.com/PennyLaneAI/pennylane/main/pennylane/x.py"},
+    )
+    session = tmp_path / "pi-session"
+    session.mkdir()
+    (session / "relay-events.jsonl").write_text(
+        "\n".join(
+            json.dumps({"kind": "connect", "host": "raw.githubusercontent.com", "port": 443, "allowed": a})
+            for a in (False, True)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    audit = audit_stream(_stream(tmp_path, [line]), META)
+    assert audit["verdict"] == "upstream_access"
+
+
+def test_package_manager_egress_is_web_used(tmp_path: Path) -> None:
+    line = _omp_call("bash", {"command": "npm install --no-audit 2>&1 | tail -5"})
+    audit = audit_stream(_stream(tmp_path, [line]), META)
+    assert audit["verdict"] == "web_used"
+    assert audit["shell_egress"] == 1
+    assert audit["contaminated"] is False
+
+
+def test_git_clone_is_shell_egress(tmp_path: Path) -> None:
+    line = _omp_call("bash", {"command": "git clone https://github.com/some/other.git"})
+    audit = audit_stream(_stream(tmp_path, [line]), META)
+    assert audit["verdict"] == "web_used"
+    assert audit["shell_egress"] == 1
+
+
+def test_urls_quoted_in_tool_output_are_not_egress(tmp_path: Path) -> None:
+    # Repo files and docs cite their own URLs; that is the agent reading the
+    # checkout, not egress. Only tool-call arguments count.
+    result = {
+        "type": "tool_result",
+        "name": "read",
+        "result": {"text": 'see "url": "git+https://github.com/PennyLaneAI/pennylane.git"'},
+    }
+    audit = audit_stream(_stream(tmp_path, [result]), META)
+    assert audit["verdict"] == "no_web"
+    assert audit["shell_egress"] == 0
+
+
+def test_repeated_egress_event_counts_once(tmp_path: Path) -> None:
+    line = _omp_call("bash", {"command": "curl -s https://example.com/x.tar.gz"})
+    repeat = dict(line, type="tool_execution_start")
+    audit = audit_stream(_stream(tmp_path, [line, repeat, line]), META)
+    assert audit["shell_egress"] == 1
+    assert audit["web_fetches"] == 1
+
+
+def test_relative_and_url_words_are_not_outside_paths(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    line = _omp_call(
+        "bash",
+        {
+            "command": (
+                "curl -s https://api.github.com/repos/x/commits "
+                "&& cat ./middleware/router.go && ls ~/.cache/xx"
+            )
+        },
+    )
+    fs = audit_filesystem(_stream(tmp_path, [line]), ws, "t1", tmp_path)
+    assert fs["verdict"] == "clean"
+    assert fs["out_of_workspace_paths"] == []
+
+
+def test_redacted_scratch_path_is_inside_perimeter(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    line = _omp_call(
+        "bash",
+        {"command": "cd /home/u/.cache/vulcanbench/vulcanbench-oss-tas[REDACTED]/workspace && pytest"},
+    )
+    fs = audit_filesystem(_stream(tmp_path, [line]), ws, "oss-task", tmp_path)
+    assert fs["verdict"] == "clean"
+
+
+def test_system_roots_are_plumbing_not_outside(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    line = _omp_call(
+        "bash",
+        {"command": "which python3 && /opt/envs/x/bin/python /tmp/vb-session/run/probe.py"},
+    )
+    fs = audit_filesystem(_stream(tmp_path, [line]), ws, "oss-task", tmp_path)
+    assert fs["verdict"] == "clean"

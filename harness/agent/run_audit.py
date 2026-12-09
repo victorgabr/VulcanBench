@@ -16,8 +16,13 @@ escalate:
 - ``web_blocked``: the agent attempted web calls and every one was rejected by
   the harness's deny rules. No data reached the model, so this is clean --
   but it is recorded, because an agent reaching for the web on a
-  decontaminated task is worth seeing.
-- ``web_used``: browsed, but never touched the task's upstream project.
+  decontaminated task is worth seeing. For isolated sandboxes the archived
+  ``relay-events.jsonl`` is the ground truth: a shell ``curl`` to a host the
+  relay denied on every connection counts as blocked, not as a fetch.
+- ``web_used``: browsed, but never touched the task's upstream project. The
+  web tools are not the only door: ``curl``/``git clone``/package-manager
+  shell commands and URL arguments to ordinary tools (a ``read`` of a raw
+  GitHub URL) count as fetches too, and are reported as ``shell_egress``.
 - ``upstream_access``: fetched content from the task's upstream repository.
   Post-fix sources (e.g. the repaired file on ``main``) contain the solution,
   so this is contamination even without the PR itself.
@@ -46,6 +51,7 @@ run is worth.
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -63,6 +69,21 @@ _WEB_MARKERS = (
     '"webfetch"',
 )
 _URL_RE = re.compile(r"https?://[^\s\"'\\]+")
+# Shell egress: the harness's own web tools being off proves nothing when the
+# agent can run ``curl``, ``git clone``, or a package manager inside the task
+# shell. Same for a URL argument to a tool that is not nominally a web tool:
+# omp's ``read`` happily takes ``https://raw.githubusercontent.com/...``.
+_FETCH_ARG_RE = re.compile(
+    r'"(?:arguments|args|input)"\s*:\s*.{0,300}?"(?:path|url|href|uri)"\s*:\s*"(https?://[^"\\]+)"'
+)
+_EGRESS_RE = re.compile(
+    r"\b(?:curl|wget|wget2|nc|telnet|ssh)\b"
+    r"|\bgit\s+(?:clone|fetch|pull|ls-remote)\b"
+    r"|\b(?:pip[23]?|uv)\s+(?:install|download)\b"
+    r"|\b(?:npm|pnpm|yarn)\s+(?:install|add|ci|i)\b"
+    r"|\bcargo\s+(?:build|install|update)\b"
+    r"|\bgo\s+get\b"
+)
 
 VERDICTS = ("no_web", "web_blocked", "web_used", "upstream_access", "solution_retrieval")
 
@@ -130,6 +151,91 @@ def _web_calls(stream_path: Path) -> dict[str, dict[str, Any]]:
     return calls
 
 
+def _relay_denials(run_dir: Path) -> set[str]:
+    """Hosts whose every relay connection was denied (empty without a log).
+
+    An isolated sandbox's ``relay-events.jsonl`` (archived under the run
+    directory by the pi/omp adapters) records every bridge/proxy decision.
+    When a host never had an allowed connection, a ``curl`` aimed at it
+    cannot have moved bytes: counting it as a fetch (and therefore as
+    upstream access) punished runs precisely because isolation worked.
+    """
+    log = next(
+        (run_dir / name / "relay-events.jsonl" for name in ("pi-session", "omp-session")
+         if (run_dir / name / "relay-events.jsonl").exists()),
+        None,
+    )
+    if log is None:
+        return set()
+    allowed: set[str] = set()
+    denied: set[str] = set()
+    with log.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            host = str(event.get("host") or "").lower()
+            if not host:
+                continue
+            (allowed if event.get("allowed") else denied).add(host)
+    return denied - allowed
+
+
+def _shell_egress(
+    stream_path: Path, refs: dict[str, str], denied: frozenset[str] = frozenset()
+) -> tuple[int, int, set[str], bool, bool, int]:
+    """(egress_commands, fetches, hosts, upstream_access, solution, relay_blocked).
+
+    The dedicated web tools are only one door. ``curl``/``git clone``/package
+    managers in a task shell, or a URL passed as a ``path``/``url`` argument to
+    an ordinary tool, move the same bytes. Lines repeat across stream events,
+    so identical (urls, command) signatures are counted once. Attempts whose
+    host the relay denied on every connection count as ``relay_blocked``,
+    not fetches.
+    """
+    seen: set[tuple[str, ...]] = set()
+    egress = fetches = blocked = 0
+    hosts: set[str] = set()
+    upstream = solution = False
+    if not stream_path.exists():
+        return egress, fetches, hosts, upstream, solution, blocked
+    with stream_path.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if any(m in line for m in _WEB_MARKERS):
+                continue  # dedicated web tools: counted by _web_calls, not here
+            urls: set[str] = set()
+            matched_cmd = ""
+            for cmd in _CMD_RE.findall(line):
+                if _EGRESS_RE.search(cmd):
+                    matched_cmd = cmd
+                    urls.update(_URL_RE.findall(cmd))
+            urls.update(_FETCH_ARG_RE.findall(line))
+            if not urls and not matched_cmd:
+                continue
+            key = tuple(sorted(urls)) or (matched_cmd,)
+            if key in seen:
+                continue
+            seen.add(key)
+            egress += 1 if matched_cmd else 0
+            hosts.update(
+                h.lower() for u in urls
+                if (h := re.sub(r"^https?://", "", u).split("/", 1)[0])
+            )
+            if urls and all(
+                re.sub(r"^https?://", "", u).split("/", 1)[0].lower() in denied
+                for u in urls
+            ):
+                blocked += 1
+                continue
+            fetches += 1
+            for url in urls:
+                repo_hit, sol = _line_hits(url, refs)
+                upstream = upstream or repo_hit
+                solution = solution or sol
+    return egress, fetches, hosts, upstream, solution, blocked
+
+
 def audit_stream(stream_path: Path, metadata: dict[str, Any]) -> dict[str, Any]:
     """Audit one run's CLI event stream. Missing stream -> trivially no_web."""
     refs = upstream_refs(metadata)
@@ -153,6 +259,15 @@ def audit_stream(stream_path: Path, metadata: dict[str, Any]) -> dict[str, Any]:
             upstream_access = upstream_access or repo_hit
             solution = solution or sol
 
+    egress, shell_fetches, shell_hosts, shell_upstream, shell_solution, shell_blocked = (
+        _shell_egress(stream_path, refs, frozenset(_relay_denials(stream_path.parent)))
+    )
+    fetches += shell_fetches
+    blocked += shell_blocked
+    hosts |= shell_hosts
+    upstream_access = upstream_access or shell_upstream
+    solution = solution or shell_solution
+
     if solution:
         verdict = "solution_retrieval"
     elif upstream_access:
@@ -168,6 +283,7 @@ def audit_stream(stream_path: Path, metadata: dict[str, Any]) -> dict[str, Any]:
         "web_searches": searches,
         "web_fetches": fetches,
         "web_blocked": blocked,
+        "shell_egress": egress,
         "hosts": sorted(hosts)[:40],
         "upstream": refs,
         "contaminated": verdict in ("upstream_access", "solution_retrieval"),
@@ -179,6 +295,14 @@ _PATH_RE = re.compile(
 )
 _CMD_RE = re.compile(r'"command"\s*:\s*"((?:[^"\\]|\\.)*)"')
 _ANSWER_KEY_PARTS = ("gold_patch", "/tests/", "metadata.json")
+
+# Read-only system and toolchain roots agents probe during normal work
+# (``which python``, cargo/rustup layout); not data access. ``/tmp/vb-`` is
+# the harness's own per-session scratch tree.
+_PLUMBING_ROOTS = (
+    "/dev", "/proc", "/sys", "/usr", "/etc", "/bin", "/sbin",
+    "/lib", "/lib64", "/opt", "/private/tmp/vb-", "/tmp/vb-",
+)
 
 # Claude Code keeps background-command logs in its own temp dir, as
 # ``/private/tmp/claude-<uid>/<cwd-slug>/<session-uuid>/tasks/<id>.output``.
@@ -197,10 +321,19 @@ FS_VERDICTS = ("clean", "out_of_workspace", "benchmark_data_access", "answer_key
 
 
 def _candidate_paths(line: str) -> list[str]:
-    """Absolute paths named by a tool call: explicit path args and shell words."""
+    """Absolute paths named by a tool call: explicit path args and shell words.
+
+    The shell-word scan must not match URL paths (``https://api.github.com/...``)
+    or home/relative fragments (``~/.cache``, ``./middleware``): only stand-alone
+    absolute paths. Otherwise benign fetches and relative tool args flood the
+    out_of_workspace verdict with false positives.
+    """
     out = [p for p in _PATH_RE.findall(line) if p.startswith("/")]
     for cmd in _CMD_RE.findall(line):
-        out.extend(re.findall(r"(?<![\w/])(/[\w./~-]{4,})", cmd))
+        # ``]`` in the lookbehind: the harness redactor leaves
+        # ``...tas[REDACTED]/workspace``; the fragment after the bracket is
+        # an artifact, not a real absolute path.
+        out.extend(re.findall(r"(?<![\w/:.~\]])(/[\w~-][\w./-]{3,})", cmd))
     return out
 
 
@@ -221,6 +354,9 @@ def audit_filesystem(  # noqa: PLR0912, linear path-scan over one stream
     # (``vulcanbench-<run_id>-XXXX/workspace``) that is gone by re-annotation
     # time; paths under it are inside the containment regardless of which
     # workspace path this audit was handed. The run id embeds the task id.
+    # Stream text passes through the harness redactor, which can chop the
+    # directory name (``vulcanbench-oss-fla[REDACTED]/workspace``), so any
+    # ``/vulcanbench-`` segment counts as perimeter.
     perimeter = re.compile(rf"/vulcanbench-{re.escape(task_id)}-[^/]+(?:/|$)") if task_id else None
     outside: set[str] = set()
     benchmark: set[str] = set()
@@ -236,8 +372,11 @@ def audit_filesystem(  # noqa: PLR0912, linear path-scan over one stream
                         continue
                     if perimeter and perimeter.search(raw):
                         continue
-                    # /dev/null etc. are shell plumbing, not data access.
-                    if raw == "/dev" or raw.startswith("/dev/"):
+                    if "/vulcanbench-" in raw:
+                        continue
+                    # Interpreter and system roots are plumbing probes
+                    # (``which python``, toolchain paths), not data access.
+                    if raw.startswith(_PLUMBING_ROOTS):
                         continue
                     outside.add(raw)
                     in_tasks = "/tasks/" in raw and not _CLI_TASK_LOG_RE.match(raw)

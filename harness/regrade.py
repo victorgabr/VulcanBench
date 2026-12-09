@@ -152,6 +152,7 @@ def regrade_run(
         if sandbox == "docker":
             resolved_image = resolve_sandbox_image(task, image)
             executor = DockerToolExecutor(workspace, image=resolved_image, network=False)
+            executor.verify_bind_mount()
             runner = _docker_runner(executor)
         else:
             runner = None  # host runner (default in run_declarative_verifier)

@@ -7,6 +7,66 @@ changing run conditions. Suite-level policy for v4 lives in
 [tasks/coding-intelligence-index-v4/CHARTER.md](../tasks/coding-intelligence-index-v4/CHARTER.md);
 entries here record the measurements behind those rules.
 
+## 2026-12-04: the pi and omp Linux sandbox masks all host data; the agent sees the base OS and its workspace only
+
+In the Qwen4-35B pi v3 sweep on 2026-12-04 the bwrap sandbox bind-mounted
+the whole host read-only, and models treated that as their playground.
+Agent-run `find /` searches (hunting `blinker`/`werkzeug` site-packages
+that exist only in the Docker verifier image) crawled the 878 GiB home tree
+and two mounted 5.5 TB HDDs, burning a whole medium-scale task budget
+(1200 s) with the task still blocked on disk I/O; integrity audits flagged
+out_of_workspace reads (other runs' `~/.cache/vulcanbench` directories,
+host package caches) whenever the agent explored.
+
+Decision: `_bwrap_argv` (shared by the pi and omp adapters) now masks host
+data with tmpfs: `/home`, `/root`, `/mnt`, `/media`, `/srv`, `/var`, `/run`,
+host `/tmp` (other runs' session dirs and relay sockets), and every
+non-root block-device mount listed in `/proc/self/mountinfo`. The base OS
+(`/usr`, `/etc`, …) stays read-only so agent shell tools work; the only
+things rebound read-only out of the masked home tree are the pinned agent
+runtime: node binary plus the Pi release directory for pi, the single omp
+binary for omp. The workspace/scratch binds come after the masks, so bwrap
+re-creates their parents above the tmpfs. The v3 agent phase needs nothing
+from host home trees (python test deps live only in the Docker verifier
+image), so nothing is lost; if a future suite needs host-installed deps,
+expose them through an explicit ro-bind argument, never by unmasking.
+Verified: a throwaway bwrap probe showed `/home/vl8fn`, `/SixTBHDD1` and
+`/var/lib/docker` as empty tmpfs while the workspace listed and
+`node <pinned cli> --version` succeeded inside the sandbox; sandbox-shape
+tests in tests/test_pi_agent.py. Comparability: runs before this date had
+a strictly host-readable sandbox; pi/omp numbers crossing 2026-12-04 are
+not run-condition-identical. Revisit if agents need host-installed tool
+chains, not just the OS.
+
+## 2026-11-03: omp CLI runs default to an isolated network with a bridged model endpoint
+
+The omp harness previously shared the host network under bwrap, and an
+uncontaminated-policy v3 sweep showed the agent reaching upstream sources:
+in a shared-network sweep, diffs byte-identical to the gold patch appeared
+with upstream names in agent-authored commit messages (one such run scored
+1.0 and had to be voided; 9 of 47 task dirs in that sweep were voided).
+Since every v3 task derives from a public PR, an open network hands the
+agent the fix.
+
+Decision: the Linux omp sandbox now runs `--unshare-net` by default. The
+agent's netns has loopback only. Two socat bridges inside it forward
+127.0.0.1:3128 (HTTP forward proxy) and 127.0.0.1:3129 (raw tunnel) to
+AF_UNIX sockets served by `harness/agent/net_relay.py` on the host. The
+staged `models.yml` baseUrl is rewritten to the bridge, so model calls work
+without the agent runtime honouring any proxy variable; a web tool that
+dials a hostname directly has no route. Package-manager egress (curl/git/
+npm/pip) is opt-in per machine through `VULCANBENCH_NET_ALLOW`
+(comma-separated exact hostnames; the relay answers 403 and logs every
+proxy decision to `relay-events.jsonl` in the session scratch).
+`VULCANBENCH_OMP_OPEN_NET=1` restores the old shared-network sandbox.
+Verified on the host: direct egress fails DNS, proxied CONNECT to a
+non-allowlisted host gets 403, an allowlisted host streams 200, and the
+model endpoint answers over the bridge (tests/test_net_relay.py plus a
+live bwrap probe). Docker-sandboxed verification is unaffected: the agent
+never entered the task container; it is the host-side bwrap process whose
+network is cut. Revisit when tasks move off public-PR derivations or when
+omp gains a first-class proxy mode.
+
 ## 2026-10-18: orchestration reserves grading time and keeps failed-round work
 
 Three run-condition fixes to the orchestrator engine, measured across the 27
