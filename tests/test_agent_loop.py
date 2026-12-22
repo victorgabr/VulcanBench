@@ -17,7 +17,9 @@ from harness.agent.providers import LLMProvider, LLMResponse, TokenUsage, ToolIn
 from harness.redaction import MAX_FIELD_CHARS
 
 
-def test_cli_workspace_honors_vulcanbench_tmp_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_workspace_honors_vulcanbench_tmp_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """CLI-harness scratch trees relocate onto daemon-visible paths."""
     scratch = tmp_path / "scratch"
     monkeypatch.setenv("VULCANBENCH_TMP_ROOT", str(scratch))
@@ -213,9 +215,9 @@ def test_run_agent_cli_agent_phase_reserves_grading_time(
     budget withheld, so an agent that runs out of wall clock mid-solution is
     still graded on its real work instead of zeroed by the budget guard.
     """
-    import time
+    import time  # noqa: PLC0415
 
-    import harness.agent.cli_agents as cli_agents_mod
+    import harness.agent.cli_agents as cli_agents_mod  # noqa: PLC0415
 
     class _SlowAdapter:
         harness_id = "codex"

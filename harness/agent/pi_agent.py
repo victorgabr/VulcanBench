@@ -28,14 +28,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from harness.agent.net_relay import (
-    BRIDGE_PORT,
-    PROXY_PORT,
-    NetRelay,
-    bridge_wrap,
-    endpoint_origin,
-)
-
 from harness.agent.cli_agents import (
     CliAgentOutcome,
     HarnessCapabilities,
@@ -43,6 +35,13 @@ from harness.agent.cli_agents import (
     _subscription_env,
 )
 from harness.agent.muse_code import boundary_profile
+from harness.agent.net_relay import (
+    BRIDGE_PORT,
+    PROXY_PORT,
+    NetRelay,
+    bridge_wrap,
+    endpoint_origin,
+)
 from harness.agent.providers import ProviderError
 from harness.pricing import cost_usd
 from harness.redaction import sanitize
@@ -157,9 +156,7 @@ def _agent_runtime_binds(node: Path, cli: Path) -> tuple[Path, Path]:
     return (node, bundle)
 
 
-def _bwrap_argv(
-    workspace: Path, scratch: Path, agent_ro_binds: tuple[Path, ...] = ()
-) -> list[str]:
+def _bwrap_argv(workspace: Path, scratch: Path, agent_ro_binds: tuple[Path, ...] = ()) -> list[str]:
     """Linux confinement: base OS read-only with all host data masked (see
     SANDBOX_MASKS), writes only workspace and scratch, and only the pinned
     agent runtime readable out of the masked home tree. The masks come
@@ -360,9 +357,12 @@ class PiAdapter:
                 # an audited pi sweep on shared network reached upstream PRs or
                 # egressed out of policy in 13 of 14 runs.
                 models_json = agent_dir / "models.json"
-                base = json.loads(models_json.read_text(encoding="utf-8")).get("providers", {}).get(
-                    provider, {}
-                ).get("baseUrl")
+                base = (
+                    json.loads(models_json.read_text(encoding="utf-8"))
+                    .get("providers", {})
+                    .get(provider, {})
+                    .get("baseUrl")
+                )
                 if not base:
                     raise ProviderError(
                         f"network isolation: provider {provider!r} declares no baseUrl in "
@@ -389,8 +389,12 @@ class PiAdapter:
                 confinement = [*confinement, "--unshare-net"]
                 proxy_url = f"http://127.0.0.1:{PROXY_PORT}"
                 for key in (
-                    "HTTP_PROXY", "http_proxy", "HTTPS_PROXY",
-                    "https_proxy", "ALL_PROXY", "all_proxy",
+                    "HTTP_PROXY",
+                    "http_proxy",
+                    "HTTPS_PROXY",
+                    "https_proxy",
+                    "ALL_PROXY",
+                    "all_proxy",
                 ):
                     env[key] = proxy_url
                 for key in ("NO_PROXY", "no_proxy"):
@@ -417,7 +421,11 @@ class PiAdapter:
                 f"$TMPDIR ({scratch / 'tmp'}).\n\n"
             )
         cmd = [
-            *(confinement if shell_wrap is None else [*confinement, "/bin/sh", "-c", shell_wrap, "vb-agent"]),
+            *(
+                confinement
+                if shell_wrap is None
+                else [*confinement, "/bin/sh", "-c", shell_wrap, "vb-agent"]
+            ),
             str(node),
             str(cli),
             "--mode",
@@ -548,9 +556,7 @@ class PiAdapter:
                 archive = Path(stream_log_path).parent / "pi-session"
                 archive.mkdir(exist_ok=True)
                 with suppress(OSError):
-                    shutil.copyfile(
-                        scratch / "relay-events.jsonl", archive / "relay-events.jsonl"
-                    )
+                    shutil.copyfile(scratch / "relay-events.jsonl", archive / "relay-events.jsonl")
             shutil.rmtree(scratch, ignore_errors=True)
         if stream_log_path:
             archive = Path(stream_log_path).parent / "pi-session"

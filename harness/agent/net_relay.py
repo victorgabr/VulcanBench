@@ -19,6 +19,7 @@ hostname to the relay in the CONNECT/absolute-form line, and everything is
 resolved host-side. Deny decisions are appended to ``log_path`` (JSON
 lines) so a run can show what the agent tried to reach.
 """
+
 from __future__ import annotations
 
 import json
@@ -63,7 +64,7 @@ def bridge_wrap(socket_dir: Path) -> str:
     and kill the bridges the agent needs.
     """
     watch = (
-        "while :; do st=$(cut -d\")\" -f2- /proc/$PPID/stat 2>/dev/null) "
+        'while :; do st=$(cut -d")" -f2- /proc/$PPID/stat 2>/dev/null) '
         '|| break; st=${st##*")"}; st=${st# }; st=${st%% *}; '
         '[ "$st" = Z ] && break; sleep 1; done'
     )
@@ -146,7 +147,10 @@ class NetRelay:
 
     def start(self) -> None:
         self.socket_dir.mkdir(parents=True, exist_ok=True)
-        for name, handler in (("bridge.sock", self._handle_bridge), ("proxy.sock", self._handle_proxy)):
+        for name, handler in (
+            ("bridge.sock", self._handle_bridge),
+            ("proxy.sock", self._handle_proxy),
+        ):
             path = self.socket_dir / name
             if path.exists():
                 path.unlink()
@@ -178,7 +182,9 @@ class NetRelay:
     def _log(self, kind: str, host: str, port: int, allowed: bool) -> None:
         if not self.log_path:
             return
-        line = json.dumps({"ts": time.time(), "kind": kind, "host": host, "port": port, "allowed": allowed})
+        line = json.dumps(
+            {"ts": time.time(), "kind": kind, "host": host, "port": port, "allowed": allowed}
+        )
         with self._log_lock, self.log_path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
 
@@ -201,7 +207,9 @@ class NetRelay:
 
     def _deny(self, client: socket.socket, why: str) -> None:
         with suppress(OSError):
-            client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            client.sendall(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
         client.close()
         del why
 
@@ -265,7 +273,9 @@ class NetRelay:
             return
         try:
             upstream = socket.create_connection((host, port), timeout=10)
-            origin_line = f"{method} {parts.path or '/'}{'?' + parts.query if parts.query else ''} HTTP/1.1"
+            origin_line = (
+                f"{method} {parts.path or '/'}{'?' + parts.query if parts.query else ''} HTTP/1.1"
+            )
             upstream.sendall(origin_line.encode("latin-1") + _LINE)
             for header in headers:
                 upstream.sendall(header + _LINE)

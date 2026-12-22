@@ -325,8 +325,12 @@ class OmpAdapter:
                 confinement = [*confinement, "--unshare-net"]
                 proxy_url = f"http://127.0.0.1:{PROXY_PORT}"
                 for key in (
-                    "HTTP_PROXY", "http_proxy", "HTTPS_PROXY",
-                    "https_proxy", "ALL_PROXY", "all_proxy",
+                    "HTTP_PROXY",
+                    "http_proxy",
+                    "HTTPS_PROXY",
+                    "https_proxy",
+                    "ALL_PROXY",
+                    "all_proxy",
                 ):
                     env[key] = proxy_url
                 for key in ("NO_PROXY", "no_proxy"):
@@ -485,9 +489,7 @@ class OmpAdapter:
                 archive = Path(stream_log_path).parent / "omp-session"
                 archive.mkdir(exist_ok=True)
                 with suppress(OSError):
-                    shutil.copyfile(
-                        scratch / "relay-events.jsonl", archive / "relay-events.jsonl"
-                    )
+                    shutil.copyfile(scratch / "relay-events.jsonl", archive / "relay-events.jsonl")
             shutil.rmtree(scratch, ignore_errors=True)
         if stream_log_path:
             archive = Path(stream_log_path).parent / "omp-session"

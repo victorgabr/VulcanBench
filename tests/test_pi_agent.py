@@ -1,9 +1,9 @@
 """Pi adapter: pinning, usage receipts, cost cap and metered-billing summaries."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
-import json
 
 import pytest
 
@@ -46,7 +46,9 @@ class _FakeProc:
         return self.returncode if self._done else None
 
 
-def _assistant(stop="stop", input_=1000, output=100, cache_read=0, model="muse-wonder-1.0", provider="meta"):
+def _assistant(
+    stop="stop", input_=1000, output=100, cache_read=0, model="muse-wonder-1.0", provider="meta"
+):
     usage = {
         "input": input_,
         "output": output,
@@ -153,7 +155,11 @@ def test_run_counts_usage_and_records_api_billing(tmp_path, monkeypatch):
     assert outcome.billing == "api" and outcome.auth_method == "api-key"
     assert outcome.cli_reported_cost_usd == 0.02
     cmd = launched["cmd"]
-    assert cmd[0] in ("/usr/bin/sandbox-exec", "bwrap") and "--no-context-files" in cmd and "--offline" in cmd
+    assert (
+        cmd[0] in ("/usr/bin/sandbox-exec", "bwrap")
+        and "--no-context-files" in cmd
+        and "--offline" in cmd
+    )
     assert cmd[cmd.index("--thinking") + 1] == "low"
     assert cmd[cmd.index("--model") + 1] == "muse-wonder-1.0"
     assert launched["env"]["MUSE_API_KEY"] == "meta-test-key"
@@ -245,12 +251,20 @@ def test_declared_provider_is_bridged_and_network_isolated(tmp_path, monkeypatch
     workspace = _pin(tmp_path, monkeypatch)
     monkeypatch.delenv("VULCANBENCH_PI_OPEN_NET")
     config = Path(os.environ["VULCANBENCH_PI_CONFIG"])
-    (config / "models.json").write_text(json.dumps({"providers": {"cafezin": {
-        "baseUrl": "http://172.28.34.12:8080/v1",
-        "api": "openai-completions",
-        "apiKey": "local",
-        "models": [{"id": "qwen-test", "name": "t"}],
-    }}}))
+    (config / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "cafezin": {
+                        "baseUrl": "http://172.28.34.12:8080/v1",
+                        "api": "openai-completions",
+                        "apiKey": "local",
+                        "models": [{"id": "qwen-test", "name": "t"}],
+                    }
+                }
+            }
+        )
+    )
     launched = {}
 
     def fake_popen(cmd, **popen_kwargs):

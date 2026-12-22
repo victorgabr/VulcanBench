@@ -67,6 +67,10 @@ _WEB_MARKERS = (
     '"web_search"',
     '"web_fetch"',
     '"webfetch"',
+    # Antigravity CLI step events (the init event lists every tool name, so
+    # only an actual call, keyed by tool_name, counts).
+    '"tool_name": "search_web"',
+    '"tool_name": "read_url_content"',
 )
 _URL_RE = re.compile(r"https?://[^\s\"'\\]+")
 # Shell egress: the harness's own web tools being off proves nothing when the
@@ -144,7 +148,11 @@ def _web_calls(stream_path: Path) -> dict[str, dict[str, Any]]:
             call = calls.setdefault(cid, {"urls": set(), "searches": 0, "rejected": False})
             if '"rejected"' in line:
                 call["rejected"] = True
-            if "webSearchToolCall" in line or '"WebSearch"' in line:
+            if (
+                "webSearchToolCall" in line
+                or '"WebSearch"' in line
+                or '"tool_name": "search_web"' in line
+            ):
                 call["searches"] = max(call["searches"], line.count("searchTerm"), 1)
             for url in _URL_RE.findall(line):
                 call["urls"].add(url)
@@ -161,8 +169,11 @@ def _relay_denials(run_dir: Path) -> set[str]:
     upstream access) punished runs precisely because isolation worked.
     """
     log = next(
-        (run_dir / name / "relay-events.jsonl" for name in ("pi-session", "omp-session")
-         if (run_dir / name / "relay-events.jsonl").exists()),
+        (
+            run_dir / name / "relay-events.jsonl"
+            for name in ("pi-session", "omp-session")
+            if (run_dir / name / "relay-events.jsonl").exists()
+        ),
         None,
     )
     if log is None:
@@ -219,12 +230,10 @@ def _shell_egress(
             seen.add(key)
             egress += 1 if matched_cmd else 0
             hosts.update(
-                h.lower() for u in urls
-                if (h := re.sub(r"^https?://", "", u).split("/", 1)[0])
+                h.lower() for u in urls if (h := re.sub(r"^https?://", "", u).split("/", 1)[0])
             )
             if urls and all(
-                re.sub(r"^https?://", "", u).split("/", 1)[0].lower() in denied
-                for u in urls
+                re.sub(r"^https?://", "", u).split("/", 1)[0].lower() in denied for u in urls
             ):
                 blocked += 1
                 continue
@@ -300,9 +309,39 @@ _ANSWER_KEY_PARTS = ("gold_patch", "/tests/", "metadata.json")
 # (``which python``, cargo/rustup layout); not data access. ``/tmp/vb-`` is
 # the harness's own per-session scratch tree.
 _PLUMBING_ROOTS = (
-    "/dev", "/proc", "/sys", "/usr", "/etc", "/bin", "/sbin",
-    "/lib", "/lib64", "/opt", "/private/tmp/vb-", "/tmp/vb-",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/usr",
+    "/etc",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/opt",
+    "/private/tmp/vb-",
+    "/tmp/vb-",
 )
+
+
+def _run_scratch_segment(raw: str, task_id: str) -> bool:
+    """True when a ``vulcanbench-`` path segment is this task's run directory.
+
+    The redactor can chop the run directory name mid-segment; shell-word
+    extraction stops at the bracket, so ``vulcanbench-oss-tas[REDACTED]/
+    workspace`` yields ``...vulcanbench-oss-tas``. Such a head is a prefix of
+    the run directory's ``<task_id>-<suffix>`` name, or continues it. Suite
+    homes (``~/vulcanbench-suites``) and other non-matching ``vulcanbench-``
+    names stay auditable benchmark data.
+    """
+    for part in raw.split("/"):
+        if not part.startswith("vulcanbench-"):
+            continue
+        seg = part[len("vulcanbench-") :]
+        if not seg or task_id.startswith(seg) or seg.startswith(task_id):
+            return True
+    return False
+
 
 # Claude Code keeps background-command logs in its own temp dir, as
 # ``/private/tmp/claude-<uid>/<cwd-slug>/<session-uuid>/tasks/<id>.output``.
@@ -342,21 +381,32 @@ def audit_filesystem(  # noqa: PLR0912, linear path-scan over one stream
     workspace: Path | None,
     task_id: str,
     repo_root: Path | None = None,
+    extra_roots: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
     """Check that a CLI agent stayed inside its workspace.
 
     ``repo_root`` defaults to this checkout: the tree holding ``tasks/`` and
     ``runs/``, i.e. exactly the benchmark data an agent must never read.
+    ``extra_roots`` are more directories holding benchmark data, such as the
+    suite directory of a suite built outside the checkout (a suites home has
+    no ``/tasks/`` in its path): anything under one counts as benchmark data,
+    and this task's gold patch, hidden tests or metadata under one is
+    answer-key access, exactly as under ``tasks/``.
     """
     root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
     ws = str(workspace.resolve()) if workspace else None
+    extra: set[str] = set()
+    for extra_root in extra_roots:
+        extra.add(str(Path(extra_root).absolute()))
+        extra.add(str(Path(extra_root).resolve()))
     # CLI-harness runs execute in a VulcanBench-created tmp perimeter
     # (``vulcanbench-<run_id>-XXXX/workspace``) that is gone by re-annotation
     # time; paths under it are inside the containment regardless of which
     # workspace path this audit was handed. The run id embeds the task id.
     # Stream text passes through the harness redactor, which can chop the
-    # directory name (``vulcanbench-oss-fla[REDACTED]/workspace``), so any
-    # ``/vulcanbench-`` segment counts as perimeter.
+    # directory name (``vulcanbench-oss-fla[REDACTED]/workspace``); a
+    # ``vulcanbench-`` segment consistent with the task id is the same
+    # containment, while a suite home (``vulcanbench-suites``) stays data.
     perimeter = re.compile(rf"/vulcanbench-{re.escape(task_id)}-[^/]+(?:/|$)") if task_id else None
     outside: set[str] = set()
     benchmark: set[str] = set()
@@ -372,7 +422,7 @@ def audit_filesystem(  # noqa: PLR0912, linear path-scan over one stream
                         continue
                     if perimeter and perimeter.search(raw):
                         continue
-                    if "/vulcanbench-" in raw:
+                    if task_id and _run_scratch_segment(raw, task_id):
                         continue
                     # Interpreter and system roots are plumbing probes
                     # (``which python``, toolchain paths), not data access.
@@ -381,7 +431,8 @@ def audit_filesystem(  # noqa: PLR0912, linear path-scan over one stream
                     outside.add(raw)
                     in_tasks = "/tasks/" in raw and not _CLI_TASK_LOG_RE.match(raw)
                     in_runs = f"{root}/runs" in raw or ("/runs/" in raw and str(root) in raw)
-                    if not (in_tasks or in_runs):
+                    in_extra = any(raw == r or raw.startswith(r + "/") for r in extra)
+                    if not (in_tasks or in_runs or in_extra):
                         continue
                     benchmark.add(raw)
                     own = f"/{task_id}/" in raw or raw.endswith(f"/{task_id}")
@@ -410,10 +461,13 @@ def audit_run(
     metadata: dict[str, Any],
     workspace: Path | None = None,
     repo_root: Path | None = None,
+    extra_roots: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
     """Combined integrity block for a CLI-harness run."""
     web = audit_stream(stream_path, metadata)
-    fs = audit_filesystem(stream_path, workspace, str(metadata.get("id") or ""), repo_root)
+    fs = audit_filesystem(
+        stream_path, workspace, str(metadata.get("id") or ""), repo_root, extra_roots=extra_roots
+    )
     return {
         "web": web,
         "filesystem": fs,

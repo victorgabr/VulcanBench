@@ -229,7 +229,7 @@ def run_orchestration(  # noqa: PLR0912, PLR0915  (linear serial loop: guards, r
                 "role": role,
                 "content": resp.content,
                 "has_tool_calls": bool(resp.tool_calls),
-                "usage": usage.model_dump(),
+                "usage": usage.to_dict(),
             },
         )
         record(role, usage.prompt_tokens, usage.completion_tokens, 1)

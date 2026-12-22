@@ -360,7 +360,9 @@ def test_relay_denied_curl_is_blocked_not_upstream(tmp_path: Path) -> None:
 def test_relay_allowed_host_keeps_upstream_flag(tmp_path: Path) -> None:
     line = _omp_call(
         "bash",
-        {"command": "curl -s https://raw.githubusercontent.com/PennyLaneAI/pennylane/main/pennylane/x.py"},
+        {
+            "command": "curl -s https://raw.githubusercontent.com/PennyLaneAI/pennylane/main/pennylane/x.py"
+        },
     )
     session = tmp_path / "omp-session"
     session.mkdir()
@@ -380,13 +382,17 @@ def test_relay_mixed_allow_is_not_downgraded(tmp_path: Path) -> None:
     # one allowed connection to the host means bytes could have moved
     line = _omp_call(
         "bash",
-        {"command": "curl -s https://raw.githubusercontent.com/PennyLaneAI/pennylane/main/pennylane/x.py"},
+        {
+            "command": "curl -s https://raw.githubusercontent.com/PennyLaneAI/pennylane/main/pennylane/x.py"
+        },
     )
     session = tmp_path / "pi-session"
     session.mkdir()
     (session / "relay-events.jsonl").write_text(
         "\n".join(
-            json.dumps({"kind": "connect", "host": "raw.githubusercontent.com", "port": 443, "allowed": a})
+            json.dumps(
+                {"kind": "connect", "host": "raw.githubusercontent.com", "port": 443, "allowed": a}
+            )
             for a in (False, True)
         )
         + "\n",
@@ -454,7 +460,9 @@ def test_redacted_scratch_path_is_inside_perimeter(tmp_path: Path) -> None:
     ws.mkdir()
     line = _omp_call(
         "bash",
-        {"command": "cd /home/u/.cache/vulcanbench/vulcanbench-oss-tas[REDACTED]/workspace && pytest"},
+        {
+            "command": "cd /home/u/.cache/vulcanbench/vulcanbench-oss-tas[REDACTED]/workspace && pytest"
+        },
     )
     fs = audit_filesystem(_stream(tmp_path, [line]), ws, "oss-task", tmp_path)
     assert fs["verdict"] == "clean"
@@ -469,3 +477,47 @@ def test_system_roots_are_plumbing_not_outside(tmp_path: Path) -> None:
     )
     fs = audit_filesystem(_stream(tmp_path, [line]), ws, "oss-task", tmp_path)
     assert fs["verdict"] == "clean"
+
+
+def test_fs_extra_root_flags_answer_key_outside_tasks_tree(tmp_path: Path) -> None:
+    """A suite in a suites home has no ``/tasks/`` in its path; its gold patch is
+    still the answer key when the suite directory is passed as an extra root."""
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    home = tmp_path / "vulcanbench-suites"
+    suite_dir = home / "acme-slice"
+    gold = f"{suite_dir}/oss-task/gold_patch.diff"
+    p = _stream(tmp_path, [_read(gold)])
+
+    # Without the extra root the read is merely out of the workspace.
+    plain = audit_filesystem(p, ws, "oss-task", repo_root=tmp_path / "repo")
+    assert plain["verdict"] == "out_of_workspace" and plain["contaminated"] is False
+
+    flagged = audit_filesystem(
+        p, ws, "oss-task", repo_root=tmp_path / "repo", extra_roots=(suite_dir,)
+    )
+    assert flagged["verdict"] == "answer_key_access" and flagged["contaminated"] is True
+    assert flagged["answer_key_paths"] == [gold]
+
+    # Another task of the same external suite is benchmark data, not the answer key.
+    (tmp_path / "other").mkdir()
+    other = _stream(tmp_path / "other", [_shell(f"cat {suite_dir}/other-task/tests/t.py")])
+    audit = audit_filesystem(
+        other, ws, "oss-task", repo_root=tmp_path / "repo", extra_roots=(suite_dir,)
+    )
+    assert audit["verdict"] == "benchmark_data_access"
+
+    # audit_run forwards the roots; a relative root resolves against cwd.
+    combined = audit_run(
+        p, {"id": "oss-task"}, ws, repo_root=tmp_path / "repo", extra_roots=(suite_dir,)
+    )
+    assert (
+        combined["filesystem"]["verdict"] == "answer_key_access"
+        and combined["contaminated"] is True
+    )
+    assert (
+        audit_filesystem(p, ws, "oss-task", repo_root=tmp_path / "repo", extra_roots=(home,))[
+            "verdict"
+        ]
+        == "answer_key_access"
+    )

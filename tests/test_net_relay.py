@@ -13,11 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from harness.agent.net_relay import NetRelay
-from harness.agent.net_relay import bridge_wrap
-from harness.agent.net_relay import endpoint_origin
+from harness.agent.net_relay import NetRelay, bridge_wrap, endpoint_origin
 from harness.agent.omp_agent import _profile_base_url, _rewrite_base_url
-from harness.agent.providers import ProviderError
 
 
 class _Origin(threading.Thread):
@@ -117,7 +114,9 @@ def test_proxy_absolute_form_rewritten_to_origin_form(tmp_path: Path) -> None:
     relay.start()
     try:
         client = _unix(tmp_path / "relay" / "proxy.sock")
-        client.sendall(f"GET http://127.0.0.1:{origin.port}/pkg HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+        client.sendall(
+            f"GET http://127.0.0.1:{origin.port}/pkg HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode()
+        )
         assert b"200 OK" in client.recv(4096)
     finally:
         relay.close()
@@ -170,9 +169,20 @@ def test_bridge_wrap_watchers_release_pipes_and_exit(tmp_path: Path) -> None:
     if shutil.which("socat") is None or shutil.which("bwrap") is None:
         pytest.skip("socat/bwrap unavailable")
     probe = subprocess.run(
-        ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-         "--unshare-net", "/bin/true"],
+        [
+            "bwrap",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--unshare-net",
+            "/bin/true",
+        ],
         capture_output=True,
+        check=False,
     )
     if probe.returncode:
         pytest.skip("bwrap with a fresh netns unavailable")
@@ -202,9 +212,13 @@ def test_bridge_wrap_watchers_release_pipes_and_exit(tmp_path: Path) -> None:
     proc = subprocess.Popen(
         [
             "bwrap",
-            "--ro-bind", "/", "/",
-            "--dev", "/dev",
-            "--proc", "/proc",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
             "--unshare-net",
             "/bin/sh",
             "-c",
